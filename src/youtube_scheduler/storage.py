@@ -4,10 +4,11 @@ import json
 import tempfile
 from pathlib import Path
 
-from youtube_scheduler.models import Video
+from youtube_scheduler.models import MetadataGenerationContext, Video
 
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 VIDEOS_FILE = DATA_DIR / "videos.json"
+AI_SETTINGS_FILE = DATA_DIR / "ai_settings.json"
 
 
 def _ensure_dir() -> None:
@@ -38,6 +39,32 @@ def _write_raw(items: list[dict]) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _write_json(path: Path, data: dict) -> None:
+    _ensure_dir()
+    fd, tmp = tempfile.mkstemp(
+        dir=DATA_DIR, suffix=".tmp", prefix="settings_"
+    )
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        Path(tmp).replace(path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _load_json(path: Path) -> dict:
+    _ensure_dir()
+    if not path.exists():
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
 
 
 def list_videos() -> list[Video]:
@@ -80,3 +107,12 @@ def delete_video(video_id: str) -> bool:
 
 def save_videos(videos: list[Video]) -> None:
     _write_raw([v.to_dict() for v in videos])
+
+
+def load_ai_settings() -> MetadataGenerationContext:
+    raw = _load_json(AI_SETTINGS_FILE)
+    return MetadataGenerationContext.from_dict(raw)
+
+
+def save_ai_settings(settings: MetadataGenerationContext) -> None:
+    _write_json(AI_SETTINGS_FILE, settings.to_dict())

@@ -18,3 +18,7 @@ credentials/token.json
 
 # Data (nunca versionar)
 data/videos.json
+data/ai_settings.json
+
+# Environment variables
+.env
