@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# Streamlit
+.streamlit/
+
+# Credentials (nunca versionar)
+credentials/client_secret.json
+credentials/token.json
+
+# Data (nunca versionar)
+data/videos.json
