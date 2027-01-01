@@ -121,6 +121,7 @@ const messages = {
   service_start: 'Serviço iniciado',
   login: 'Acesso administrativo',
   login_failed: 'Acesso recusado',
+  login_unconfigured: 'Login com Google não configurado',
   settings_saved: 'Preferências atualizadas',
   oauth_ok: 'Conta vinculada',
   oauth_failed: 'Autorização recusada',
@@ -265,11 +266,11 @@ async function refresh(force = false) {
     $('#worker').replaceChildren(div('good dot', 'API online'), div(state.worker ? 'good dot' : 'error dot', state
       .worker ? 'Worker ativo' : 'Worker parado'), small(location.host+' · v2.0.0'));
     if (!loaded) {
+      showUser(state.user);
       route();
       loaded = true;
       const params = new URLSearchParams(location.search);
-      if (params.has('oauth') || params.has('client')) notice(params.get('oauth') === 'ok' || params.get('client') ===
-        'ok' ? 'Configuração concluída' : 'Confira o cliente OAuth, a conta e o ID do canal.');
+      if (params.has('oauth')) notice(params.get('oauth') === 'ok' ? 'Configuração concluída' : 'Confira o cliente OAuth, a conta e o ID do canal.');
       history.replaceState(null, '', location.pathname + location.hash);
       for (const c of state.channels)
         if (!c.time || Date.now()/1000-c.time>900) checkIntegration(c.alias);
@@ -291,6 +292,17 @@ async function refresh(force = false) {
     $('#warning').hidden = false;
     $('#warning').textContent = 'Dados desatualizados. Tentando reconectar…';
   }
+}
+
+function showUser(user) {
+  const text = div('grow', el('strong', '', user.name), small(user.email));
+  $('#user').replaceChildren(text);
+  if (/^https:\/\/[a-z0-9-]+\.googleusercontent\.com\//.test(user.picture)) $('#user').prepend(Object.assign(el(
+    'img'), {
+    src: user.picture,
+    alt: '',
+    referrerPolicy: 'no-referrer'
+  }));
 }
 
 function videoRow(j) {
@@ -745,20 +757,9 @@ function settings() {
     e.preventDefault();
     perform('settings', Object.fromEntries(new FormData(pref)), 'Preferências salvas')
   };
-  const client = form('client', title('Cliente OAuth do Google'), small('Cliente ativo · ' + ({
-      installed: 'Desktop',
-      web: 'Web'
-    } [state.client] || 'não configurado')), small('Para cliente Web, cadastre o retorno ' + location.origin + '/'),
-    field('JSON do cliente OAuth', Object.assign(el('textarea'), {
-      name: 'config',
-      autocomplete: 'off',
-      required: true,
-      rows: 3,
-      spellcheck: false
-    })), hidden('confirm', 'yes'), submit('Salvar cliente'));
-  client.onsubmit = e => {
-    if (!confirm('Usar este cliente em novas autorizações?')) e.preventDefault()
-  };
+  const client = stack(title('Cliente OAuth do Google'), small(
+    'Definido por GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET. URIs de redirecionamento no Google Cloud Console:'), el(
+    'pre', '', state.callbacks.join('\n')));
   const l = state.limits,
     gb = n => (n / 1073741824).toFixed(1) + ' GiB';
   return div('pair', stack(div('box pad', pref),
@@ -818,8 +819,6 @@ modal.onclose = () => {
   detailId = null
 };
 window.onhashchange = route;
-const why = new URLSearchParams(location.search).get('login');
-if (why) $('#reason').textContent = why === 'limit' ? 'Aguarde um minuto e tente novamente.' : 'Chave inválida.';
 refresh();
 setInterval(() => {
   if (state) refresh()

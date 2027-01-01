@@ -8,26 +8,28 @@ O YouTube Scheduler recebe metadados e IDs privados do Google Drive pelo painel 
 
 ## Deploy com Docker Compose
 
-Com Docker Compose disponível e `.env.v2` já configurado, execute na raiz do repositório para iniciar ou atualizar o serviço.
+Com Docker Compose disponível e `.env.v2` já configurado (inclusive as [variáveis de acesso](#variáveis-de-ambiente)), execute na raiz do repositório para iniciar ou atualizar o serviço.
 
 ```sh
 docker compose up -d --build
 ```
 
-Abra [http://127.0.0.1:8082/](http://127.0.0.1:8082/) e confira o estado com `docker compose ps`. O indicador `healthy` confirma que a API autenticou a verificação, acessou a fila e encontrou o worker ativo. A autorização do Google é verificada separadamente.
+Abra o endereço definido em `PUBLIC_URL` e confira o estado com `docker compose ps`. O indicador `healthy` confirma que a API autenticou a verificação, acessou a fila e encontrou o worker ativo. A autorização do Google é verificada separadamente.
 
 ### Primeira instalação em outro servidor
 
-Em um checkout novo, prepare os diretórios antes de subir o container para evitar que o Docker os crie como root. Execute como o usuário que será dono dos dados. O exemplo gera um Bearer aleatório sem exibi-lo e preserva qualquer `.env.v2` existente.
+Em um checkout novo, prepare os diretórios antes de subir o container para evitar que o Docker os crie como root. Execute como o usuário que será dono dos dados. O exemplo gera um Bearer aleatório sem exibi-lo e preserva qualquer `.env.v2` existente. Preencha as variáveis do Google antes do último comando.
 
 ```bash
 umask 077
 mkdir -p credentials/v2/channels data/v2
 if [ ! -e .env.v2 ]; then
-  token=$(openssl rand -hex 32) && printf 'API_TOKEN=%s\n' "$token" > .env.v2
+  token=$(openssl rand -hex 32) &&
+    { printf 'API_TOKEN=%s\n' "$token"; grep -v '^API_TOKEN=' .env.example; } > .env.v2
   unset token
 fi
 chmod 600 .env.v2
+"${EDITOR:-nano}" .env.v2
 docker compose up -d --build
 ```
 
@@ -39,7 +41,7 @@ O único serviço, `youtube-scheduler`, executa Python 3.13 e um worker Uvicorn.
 
 - `./credentials` e `./data/v2` são volumes vinculados aos mesmos diretórios do host. Inclua ambos e `.env.v2` no backup. O banco e os arquivos privados permanecem no servidor ao recriar o container.
 - O processo usa UID/GID 1000:1000, correspondentes ao proprietário neste servidor. Em outro host, preserve esse proprietário ou ajuste o usuário do Compose. Use 0700 nos diretórios e 0600 para chaves, banco e tokens. O sistema de arquivos da imagem é somente leitura.
-- O Compose lê `.env.v2` ao criar o container. Além de `API_TOKEN` obrigatório, aceita `MAX_VIDEO_BYTES` (4294967296), `MIN_FREE_BYTES` (1073741824) e `PROCESSING_TIMEOUT_SECONDS` (7200). Os caminhos dos volumes são definidos no Compose.
+- O Compose lê `.env.v2` ao criar o container. Além de `API_TOKEN` obrigatório e das [variáveis de acesso](#variáveis-de-ambiente), aceita `MAX_VIDEO_BYTES` (4294967296), `MIN_FREE_BYTES` (1073741824) e `PROCESSING_TIMEOUT_SECONDS` (7200). Os caminhos dos volumes são definidos no Compose.
 - A rotação do Bearer pelo painel grava `data/v2/api-token.env` de forma atômica. Quando existe, esse arquivo tem prioridade sobre o token inicial de `.env.v2`, inclusive após recriar o container. Atualize os cofres de OpenBot e n8n por meio seguro. Não compartilhe saídas de inspeção que contenham variáveis de ambiente.
 
 | Operação | Comando |
@@ -54,16 +56,74 @@ Prefira fazer manutenção com a fila ociosa. O Compose aguarda até 30 minutos 
 
 ## Acesso administrativo e Google
 
-Abra [o painel local](http://127.0.0.1:8082/) no servidor. Quando o domínio estiver encaminhado para a porta local, use [o painel HTTPS](https://youtube.corrigeja.com.br/). O host externo deve ser preservado com `X-Forwarded-Proto: https`. Cada origem usa sessão própria de oito horas com cookie Secure, HttpOnly e SameSite=Lax. Reiniciar encerra as sessões. A chave administrativa fica em `data/v2/admin.key`. É independente do Bearer. Para copiar na sessão gráfica local sem imprimi-la, use `xclip -selection clipboard < data/v2/admin.key`.
+O painel usa **Continuar com Google** (OAuth 2.0 e OpenID Connect). São três autorizações independentes:
 
-1. Ative Google Drive API e YouTube Data API v3 no projeto Google. Para evitar a expiração semanal de tokens em aplicativos externos, verifique se o consentimento está em produção.
-2. Em `127.0.0.1`, o cliente Desktop atual aceita o retorno `http://127.0.0.1:8082/`. Em HTTPS use um cliente OAuth do tipo **Aplicativo da Web** com URI de redirecionamento exata `https://youtube.corrigeja.com.br/`, incluindo a barra final. Importe o JSON em Configurações na própria origem HTTPS. Ele fica em `credentials/v2/web-client.json`, separado dos clientes locais. A CLI original continua disponível para autorizações Desktop realizadas em máquina confiável com navegador.
-3. Em Configurações, autorize o Drive com uma conta dedicada que possa ler os arquivos. Em Canais, confirme o alias e ID real de cada canal. A aplicação usa PKCE, estado vinculado à sessão e verificação do canal. Os tokens são comuns ao serviço. O fluxo padrão usa `drive.readonly`, `youtube.upload` e `youtube.readonly`. Habilite `youtube.force-ssl` somente se precisar editar horários no YouTube.
-4. O calendário usa o fuso de São Paulo. A interface consulta o servidor a cada cinco segundos. O worker reconcilia vídeos em lotes de até 50 por minuto. O painel só mostra publicação efetiva após confirmar visibilidade pública e processamento no YouTube.
+| Autorização | Quem autoriza | Escopos | Acesso offline | Onde fica |
+|---|---|---|---|---|
+| Login do painel | Administrador em `ADMIN_EMAILS` | `openid`, `userinfo.email`, `userinfo.profile` | Não | Sessão em memória |
+| Google Drive | Conta com acesso aos vídeos | `drive.readonly` | Sim | `credentials/v2/drive.json` |
+| Canal do YouTube | Conta dona de cada canal | `youtube.upload`, `youtube.readonly` e, se marcado, `youtube.force-ssl` | Sim | `credentials/v2/channels/<alias>.json` |
+
+Drive e canais podem usar contas diferentes entre si e diferentes do administrador. Essas contas não precisam estar em `ADMIN_EMAILS`. Cada tela pede apenas os escopos daquela etapa, sem `include_granted_scopes`, para que um token não acumule permissões de outro.
+
+### Variáveis de ambiente
+
+Defina em `.env.v2` (modelo em [.env.example](.env.example)), sem aspas e sem espaços:
+
+| Variável | Conteúdo |
+|---|---|
+| `GOOGLE_CLIENT_ID` | ID do cliente OAuth do tipo Aplicativo da Web |
+| `GOOGLE_CLIENT_SECRET` | Chave secreta desse cliente |
+| `PUBLIC_URL` | Origem do painel, sem caminho, por exemplo `https://youtube.corrigeja.com.br` |
+| `ADMIN_EMAILS` | E-mails autorizados a administrar, separados por vírgula |
+
+Se faltar alguma, a API Bearer e o worker continuam funcionando, mas o login fica desativado e o painel avisa. Depois de alterar, execute `docker compose up -d --build`.
+
+### Google Cloud Console
+
+1. Ative **Google Drive API** e **YouTube Data API v3** no projeto.
+2. Em **Google Auth Platform**, configure a tela de consentimento e os escopos da tabela acima. Para contas externas, publique o app em produção. Em modo de teste, cadastre todas as contas como usuários de teste e espere que os tokens de Drive e YouTube expirem em sete dias. Escopos sensíveis ou restritos podem exibir o aviso de app não verificado.
+3. Em **Clientes**, crie um cliente do tipo **Aplicativo da Web**.
+4. Em **URIs de redirecionamento autorizados**, cadastre exatamente estas duas, sem barra final:
+
+```text
+https://youtube.corrigeja.com.br/auth/google/callback
+https://youtube.corrigeja.com.br/oauth/google/callback
+```
+
+A primeira é o login e a segunda é a conexão do Drive e dos canais. Não é preciso cadastrar origens JavaScript. Com outro `PUBLIC_URL`, troque a origem e mantenha os caminhos. Para desenvolvimento, use `PUBLIC_URL=http://127.0.0.1:8082` e cadastre `http://127.0.0.1:8082/auth/google/callback` e `http://127.0.0.1:8082/oauth/google/callback`. HTTP é aceito somente em `127.0.0.1` ou `localhost`.
+
+### Proxy e sessões
+
+O painel responde em uma única origem, a de `PUBLIC_URL`. Com o domínio HTTPS, o túnel existente precisa preservar o cabeçalho `Host` e enviar `X-Forwarded-Proto: https`, e o painel deixa de responder em `127.0.0.1:8082`. Os quatro endpoints da API continuam disponíveis ali.
+
+As sessões duram oito horas, usam cookie Secure, HttpOnly e SameSite=Lax e são encerradas ao reiniciar o serviço. Alterações exigem token CSRF e a origem correta. O login usa `state`, `nonce` e PKCE, e o ID Token tem assinatura, emissor, audiência, expiração e `email_verified` conferidos.
+
+O primeiro login de cada e-mail grava o identificador Google `sub` no banco. Depois disso, outra conta com o mesmo e-mail é recusada. Para liberar um novo vínculo de forma intencional:
+
+```sh
+docker compose exec youtube-scheduler python -c "import main; main.database().execute('DELETE FROM admins WHERE email=?', ('voce@exemplo.com',))"
+```
+
+Use o e-mail em letras minúsculas. Para remover um administrador, retire-o de `ADMIN_EMAILS` e recrie o container.
+
+### Conectar Drive e canais
+
+Em Configurações, autorize o Drive. Em Canais, informe o alias e o ID real de cada canal e autorize com a conta dona dele. Marque a edição de agendamentos somente se for necessária. O calendário usa o fuso de São Paulo. A interface consulta o servidor a cada cinco segundos. O worker reconcilia vídeos em lotes de até 50 por minuto. O painel só mostra publicação efetiva após confirmar visibilidade pública e processamento no YouTube.
+
+A CLI `python google_api.py` continua disponível para autorizações com cliente Desktop (`credentials/client_secret.json`) em máquina confiável com navegador.
+
+### Migrar da chave administrativa
+
+1. Acrescente as quatro variáveis ao `.env.v2`.
+2. Cadastre as duas URIs no Google Cloud Console.
+3. Execute `docker compose up -d --build` e entre com o Google.
+
+Os tokens em `credentials/v2/` são preservados e não precisam ser refeitos. Cada um guarda o cliente que o emitiu, portanto **não exclua o cliente OAuth antigo** no console enquanto houver token dele. Os arquivos `data/v2/admin.key`, `credentials/v2/client.json` e `credentials/v2/web-client.json` deixam de ser usados. O envio do JSON do cliente pelo painel foi substituído pelas variáveis de ambiente.
 
 ## API de integração
 
-OpenBot e n8n usam autenticação Bearer nos quatro endpoints. Para executar os exemplos locais, carregue o token em Bash. A função passa o cabeçalho pela entrada padrão do curl para evitar que o segredo apareça nos argumentos do processo.
+OpenBot e n8n usam autenticação Bearer nos quatro endpoints, independente do login do painel. Sessões não dão acesso à API e o Bearer não dá acesso ao painel. Para executar os exemplos locais, carregue o token em Bash. A função passa o cabeçalho pela entrada padrão do curl para evitar que o segredo apareça nos argumentos do processo.
 
 ```bash
 source .env.v2
@@ -163,7 +223,7 @@ O deploy usa apenas Docker Compose. Para desenvolvimento com Python 3.13 e uv, e
 uv run --locked pytest -q
 ```
 
-Os testes de [fila e processamento](tests/test_service.py) e [painel e autenticação](tests/test_panel.py) usam SQLite temporário e respostas simuladas do Google. Eles cobrem, entre outros casos, reinicialização, prevenção de reenvios, sessões, CSRF e OAuth Web.
+Os testes de [fila e processamento](tests/test_service.py), [painel](tests/test_panel.py) e [login](tests/test_auth.py) usam SQLite temporário e respostas simuladas do Google. Eles cobrem, entre outros casos, reinicialização, prevenção de reenvios, sessões, CSRF e OAuth Web.
 
 ## Validação do agendamento
 

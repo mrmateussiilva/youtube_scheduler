@@ -8,14 +8,12 @@
 </head>
 <body>
 <section id="login" hidden>
- <form method="post" action="/admin/login" class="box">
+ <form method="post" action="/auth/google/login" class="box">
   <div class="brand"><i></i>YouTube <span>Scheduler</span></div>
   <h1>Acesso administrativo</h1>
-  <p>Use a chave local para gerenciar seus canais e publicações.</p>
-  <label>Chave de acesso<input name="key" type="password" autocomplete="current-password" required autofocus></label>
+  <p>Entre com uma conta Google autorizada para gerenciar canais e publicações.</p>
   <p id="reason" role="alert"></p>
-  <button class="primary">Entrar no painel</button>
-  <small>A chave está no arquivo <code>data/v2/admin.key</code> do servidor.</small>
+  <button class="primary" autofocus>Continuar com Google</button>
  </form>
 </section>
 <!-- painel -->
@@ -24,7 +22,7 @@
  <aside>
   <div class="brand"><i></i>YouTube <span>Scheduler</span></div>
   <nav></nav>
-  <footer><div id="worker"></div><button id="logout">Sair</button></footer>
+  <footer><div id="worker"></div><div id="user"></div><button id="logout">Sair</button></footer>
  </aside>
  <main>
   <header><div><button id="menu" aria-label="Menu"></button><h1></h1></div><div><small id="sync"></small><button class="primary" id="new">Novo vídeo</button></div></header>

@@ -14,7 +14,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, Lock, Thread
 from typing import Annotated
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import available_timezones
 
@@ -70,6 +70,8 @@ def initialize():
           CREATE TABLE IF NOT EXISTS events (
               seq INTEGER PRIMARY KEY, at TEXT, level TEXT, job TEXT, message TEXT);
           CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE IF NOT EXISTS admins (
+              email TEXT PRIMARY KEY, sub TEXT NOT NULL, bound_at TEXT NOT NULL);
           CREATE TRIGGER IF NOT EXISTS created AFTER INSERT ON jobs BEGIN
               INSERT INTO events(at,level,job,message) VALUES(NEW.created_at,'info',NEW.id,NEW.state);
           END;
@@ -243,20 +245,13 @@ async def lifespan(app):
     with (DATA / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize()
-        admin_path = DATA / "admin.key"
-        if not admin_path.exists():
-            with os.fdopen(
-                os.open(admin_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
-            ) as out:
-                out.write(secrets.token_urlsafe(32) + "\n")
-        admin_path.chmod(0o600)
-        app.state.admin_key = admin_path.read_text().strip()
-        if len(app.state.admin_key) < 24 or app.state.admin_key == token:
-            raise RuntimeError("Chave administrativa inválida")
+        app.state.auth = admin_config()
         app.state.sessions = {}
-        app.state.attempts = []
+        app.state.logins = {}
         app.state.integrations = {}
         event("service_start")
+        if not app.state.auth["ready"]:
+            event("login_unconfigured", level="warning")
         stop = Event()
         thread = Thread(target=worker, args=(stop,), name="youtube-worker")
         app.state.worker = thread
@@ -430,7 +425,14 @@ def integration_token():
     return os.environ.get("API_TOKEN", "")
 
 
-ORIGIN = google.CALLBACK.rstrip("/")
+ORIGIN = "http://127.0.0.1:8082"
+LOGIN_MESSAGES = {
+    "denied": "Autorização cancelada no Google.",
+    "expired": "A tentativa de login expirou. Tente novamente.",
+    "failed": "Não foi possível validar sua identidade no Google.",
+    "unauthorized": "Esta conta não tem acesso administrativo.",
+    "config": "Login não configurado. Confira as variáveis de ambiente no README.",
+}
 progress = {}
 settings_lock = Lock()
 schedule_lock = Lock()
@@ -519,6 +521,48 @@ def reconcile():
         event("sync_failed", level="warning")
 
 
+def public_origin(value):
+    """Normaliza PUBLIC_URL. HTTP só é aceito em loopback."""
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        return None
+    host = url.hostname
+    if (
+        not host
+        or url.username
+        or url.password
+        or url.query
+        or url.fragment
+        or url.path not in ("", "/")
+        or not (
+            url.scheme == "https"
+            or url.scheme == "http"
+            and host in ("127.0.0.1", "localhost")
+        )
+    ):
+        return None
+    if port not in (None, 443 if url.scheme == "https" else 80):
+        host = f"{host}:{port}"
+    return f"{url.scheme}://{host}"
+
+
+def admin_config():
+    # Configuração incompleta desativa só o login. A API Bearer continua ativa.
+    origin = public_origin(os.getenv("PUBLIC_URL", "").strip())
+    emails = frozenset(
+        email.strip().lower()
+        for email in os.getenv("ADMIN_EMAILS", "").split(",")
+        if email.strip()
+    )
+    return {
+        "origin": origin or ORIGIN,
+        "emails": emails,
+        "ready": bool(origin and emails and google.web_client()),
+    }
+
+
 def atomic_write(path, text):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
@@ -533,43 +577,38 @@ async def local_admin(request, call_next):
     path = request.url.path
     if path in ("/upload", "/health", "/channels") or path.startswith("/jobs/"):
         return await call_next(request)
-    host = request.headers.get("host")
-    if host == "youtube.corrigeja.com.br" and request.headers.getlist(
-        "x-forwarded-proto"
-    ) == ["https"]:
-        origin = google.WEB_CALLBACK.rstrip("/")
-    elif (
-        host == "127.0.0.1:8082"
-        and request.client
-        and (DOCKER or request.client.host in ("127.0.0.1", "::1"))
-        and not any(
-            name in request.headers
-            for name in (
-                "cf-connecting-ip",
-                "cf-ray",
-                "x-forwarded-for",
-                "forwarded",
-                "x-forwarded-host",
-                "x-forwarded-proto",
+    origin = request.app.state.auth["origin"]
+    scheme, host = origin.split("://")
+    if scheme == "https":
+        trusted = request.headers.getlist("x-forwarded-proto") == ["https"]
+    else:
+        trusted = (
+            request.client
+            and (DOCKER or request.client.host in ("127.0.0.1", "::1"))
+            and not any(
+                name in request.headers
+                for name in (
+                    "cf-connecting-ip",
+                    "cf-ray",
+                    "x-forwarded-for",
+                    "forwarded",
+                    "x-forwarded-host",
+                    "x-forwarded-proto",
+                )
             )
         )
-    ):
-        origin = ORIGIN
-    else:
+    if request.headers.get("host") != host or not trusted:
         return JSONResponse({}, 404)
-    request.state.origin = origin
     if request.method != "GET" and request.headers.getlist("origin") != [origin]:
         return JSONResponse({}, 403)
     response = await call_next(request)
     response.headers.update(
         {
             "Cache-Control": "no-store",
-            "Referrer-Policy": "same-origin"
-            if path == "/" and "code" not in request.query_params
-            else "no-referrer",
+            "Referrer-Policy": "same-origin" if path == "/" else "no-referrer",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'self'; img-src 'self' https://i.ytimg.com https://i9.ytimg.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self' https://accounts.google.com",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' https://i.ytimg.com https://i9.ytimg.com https://*.googleusercontent.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self' https://accounts.google.com",
         }
     )
     return response
@@ -581,7 +620,7 @@ def session(request: Request):
     if (
         not current
         or current["expires"] <= time.time()
-        or current["origin"] != request.state.origin
+        or current["email"] not in app.state.auth["emails"]
     ):
         raise HTTPException(401, "Sessão expirada")
     return current
@@ -614,36 +653,103 @@ async def checked(request: Request):
     return data
 
 
-@app.post("/admin/login")
-async def login(request: Request):
-    data = await form_data(request)
-    t = time.time()
-    attempts = app.state.attempts
-    attempts[:] = [a for a in attempts if a > t - 60]
-    if len(attempts) >= 6:
-        return RedirectResponse("/?login=limit", 303)
-    if not secrets.compare_digest(
-        str(data.get("key", "")).encode(), app.state.admin_key.encode()
-    ):
-        attempts.append(t)
-        event("login_failed", level="warning")
-        return RedirectResponse("/?login=invalid", 303)
-    attempts.clear()
-    sessions = app.state.sessions
-    for k in list(sessions):
-        if sessions[k]["expires"] <= t or k == request.cookies.get("scheduler"):
-            sessions.pop(k)
-    sid = secrets.token_urlsafe(32)
-    sessions[sid] = {
-        "expires": t + 28800,
-        "csrf": secrets.token_urlsafe(32),
-        "origin": request.state.origin,
-    }
-    response = RedirectResponse("/", 303)
-    response.set_cookie(
-        "scheduler", sid, httponly=True, samesite="lax", secure=True, max_age=28800
+def bind_admin(identity):
+    """O primeiro login fixa o sub do e-mail; outro sub é recusado depois."""
+    with closing(database()) as db:
+        db.execute(
+            "INSERT OR IGNORE INTO admins VALUES (?,?,?)",
+            (identity["email"], identity["sub"], now()),
+        )
+        row = db.execute(
+            "SELECT sub FROM admins WHERE email=?", (identity["email"],)
+        ).fetchone()
+    return row["sub"] == identity["sub"]
+
+
+def same_state(request, pending):
+    return (
+        bool(pending)
+        and pending["expires"] > time.time()
+        and secrets.compare_digest(
+            request.query_params.get("state", "").encode(), pending["state"].encode()
+        )
     )
-    event("login")
+
+
+@app.post("/auth/google/login")
+async def login(request: Request):
+    auth = app.state.auth
+    if not auth["ready"]:
+        return RedirectResponse("/?login=config", 303)
+    t = time.time()
+    logins = app.state.logins
+    logins.pop(request.cookies.get("scheduler_login"), None)
+    for key, item in list(logins.items()):
+        if item["expires"] <= t:
+            logins.pop(key, None)
+    # Rota sem autenticação: limitar a memória usada por tentativas abandonadas.
+    while len(logins) >= 500:
+        logins.pop(next(iter(logins)), None)
+    flow, url, state, nonce = google.begin_login(auth["origin"] + google.LOGIN_PATH)
+    key = secrets.token_urlsafe(32)
+    logins[key] = {"flow": flow, "state": state, "nonce": nonce, "expires": t + 600}
+    response = RedirectResponse(url, 303)
+    response.set_cookie(
+        "scheduler_login",
+        key,
+        httponly=True,
+        samesite="lax",
+        secure=True,
+        max_age=600,
+    )
+    return response
+
+
+def sign_in(request):
+    pending = app.state.logins.pop(request.cookies.get("scheduler_login"), None)
+    if not same_state(request, pending):
+        return "expired", None
+    code = request.query_params.get("code")
+    if "error" in request.query_params or not code:
+        return "denied", None
+    try:
+        identity = google.finish_login(pending["flow"], code, pending["nonce"])
+    except Exception:  # noqa: BLE001 - não expor respostas OAuth nem o ID Token
+        return "failed", None
+    if identity["email"] not in app.state.auth["emails"] or not bind_admin(identity):
+        return "unauthorized", None
+    return None, identity
+
+
+@app.get(google.LOGIN_PATH)
+def login_callback(request: Request):
+    error, identity = sign_in(request)
+    if error:
+        event("login_failed", level="warning")
+        response = RedirectResponse("/?login=" + error, 303)
+    else:
+        t = time.time()
+        sessions = app.state.sessions
+        for k, current in list(sessions.items()):
+            if current["expires"] <= t or k == request.cookies.get("scheduler"):
+                sessions.pop(k, None)
+        sid = secrets.token_urlsafe(32)
+        sessions[sid] = {
+            **identity,
+            "expires": t + 28800,
+            "csrf": secrets.token_urlsafe(32),
+        }
+        response = RedirectResponse("/", 303)
+        response.set_cookie(
+            "scheduler",
+            sid,
+            httponly=True,
+            samesite="lax",
+            secure=True,
+            max_age=28800,
+        )
+        event("login")
+    response.delete_cookie("scheduler_login", secure=True, httponly=True)
     return response
 
 
@@ -666,30 +772,29 @@ def assets(name: str, request: Request):
 
 @app.get("/")
 def index(request: Request):
-    if "state" not in request.query_params and "code" not in request.query_params:
-        page = BASE / "static/index.html"
-        try:
-            session(request)
-        except HTTPException:
-            reason = {
-                "limit": "Aguarde um minuto e tente novamente.",
-                "invalid": "Chave inválida.",
-            }.get(request.query_params.get("login"), "")
-            html = page.read_text().split("<!-- painel -->", 1)[0]
-            return HTMLResponse(
-                html.replace('id="login" hidden', 'id="login"').replace(
-                    'role="alert"></p>', f'role="alert">{reason}</p>'
-                )
-                + "</body></html>"
+    page = BASE / "static/index.html"
+    try:
+        session(request)
+    except HTTPException:
+        reason = request.query_params.get("login")
+        if not app.state.auth["ready"]:
+            reason = "config"
+        html = page.read_text().split("<!-- painel -->", 1)[0]
+        return HTMLResponse(
+            html.replace('id="login" hidden', 'id="login"').replace(
+                'role="alert"></p>',
+                f'role="alert">{LOGIN_MESSAGES.get(reason, "")}</p>',
             )
-        return FileResponse(page)
+            + "</body></html>"
+        )
+    return FileResponse(page)
+
+
+@app.get(google.INTEGRATION_PATH)
+def oauth_callback(request: Request):
     current = session(request)
     pending = current.pop("oauth", None)
-    if (
-        not pending
-        or pending["expires"] < time.time()
-        or request.query_params.get("state") != pending["state"]
-    ):
+    if not same_state(request, pending):
         raise HTTPException(403, "Fluxo OAuth inválido")
     alias = pending["alias"]
     try:
@@ -741,7 +846,9 @@ def oauth(request: Request, data: Annotated[dict, Depends(checked)]):
         raise HTTPException(409, "Confirme a reautorização")
     try:
         flow, url, state = google.begin_oauth(
-            alias, data.get("edit") == "yes", request.state.origin + "/"
+            alias,
+            data.get("edit") == "yes",
+            app.state.auth["origin"] + google.INTEGRATION_PATH,
         )
     except Exception:  # noqa: BLE001
         raise HTTPException(422, "Configure o cliente OAuth") from None
@@ -753,24 +860,6 @@ def oauth(request: Request, data: Annotated[dict, Depends(checked)]):
         "expires": time.time() + 600,
     }
     return RedirectResponse(url, 303)
-
-
-@app.post("/admin/client")
-def configure_client(request: Request, data: Annotated[dict, Depends(checked)]):
-    try:
-        source = json.loads(data["config"])
-        if not isinstance(source, dict):
-            raise TypeError
-        callback = request.state.origin + "/"
-        config = google.client_config(source, callback)
-        if data.get("confirm") != "yes":
-            raise ValueError
-        with settings_lock:
-            atomic_write(google.client_path(callback), json.dumps(config))
-    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        return RedirectResponse("/?client=invalid#settings", 303)
-    event("client_saved")
-    return RedirectResponse("/?client=ok#settings", 303)
 
 
 @app.get("/admin/state")
@@ -808,12 +897,6 @@ def dashboard(request: Request, current: Annotated[dict, Depends(session)]):
             "privacy": "private",
         }
         prefs.update(dict(db.execute("SELECT name,value FROM settings")))
-    try:
-        client_kind = next(
-            iter(google.client_config(callback=request.state.origin + "/"))
-        )
-    except (OSError, ValueError, KeyError, AttributeError, TypeError):
-        client_kind = None
     integrations = app.state.integrations
     channels = [
         {"alias": k, "id": v, **integrations.get(k, {})}
@@ -821,12 +904,16 @@ def dashboard(request: Request, current: Annotated[dict, Depends(session)]):
     ]
     return {
         "csrf": current["csrf"],
+        "user": {k: current[k] for k in ("name", "email", "picture")},
+        "callbacks": [
+            app.state.auth["origin"] + path
+            for path in (google.LOGIN_PATH, google.INTEGRATION_PATH)
+        ],
         "worker": app.state.worker.is_alive(),
         "jobs": jobs,
         "events": events,
         "channels": channels,
         "prefs": prefs,
-        "client": client_kind,
         "drive": {
             "registered": (google.TOKENS / "drive.json").exists(),
             **integrations.get(None, {}),

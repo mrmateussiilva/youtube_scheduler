@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 from contextvars import ContextVar
@@ -15,8 +16,10 @@ from tempfile import NamedTemporaryFile
 import requests
 from google.auth.exceptions import TransportError
 from google.auth.transport.requests import AuthorizedSession
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
 from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
+from google_auth_oauthlib.flow import Flow, InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
@@ -37,6 +40,10 @@ ALIAS = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 SCOPES = "https://www.googleapis.com/auth/"
 DRIVE = [SCOPES + "drive.readonly"]
 YOUTUBE = [SCOPES + "youtube.upload", SCOPES + "youtube.readonly"]
+# Nomes completos: o Google devolve os escopos assim e o oauthlib exige igualdade.
+IDENTITY = ["openid", SCOPES + "userinfo.email", SCOPES + "userinfo.profile"]
+LOGIN_PATH = "/auth/google/callback"
+INTEGRATION_PATH = "/oauth/google/callback"
 MAX_VIDEO = int(os.getenv("MAX_VIDEO_BYTES", "4294967296"))
 RESERVE = int(os.getenv("MIN_FREE_BYTES", "1073741824"))
 if MAX_VIDEO <= 0 or RESERVE < 0:
@@ -249,52 +256,83 @@ def authorize():
 
 
 EDIT = SCOPES + "youtube.force-ssl"
-CALLBACK = "http://127.0.0.1:8082/"
-WEB_CALLBACK = "https://youtube.corrigeja.com.br/"
 
 
-def client_path(callback):
-    return TOKENS / ("web-client.json" if callback == WEB_CALLBACK else "client.json")
+def web_client():
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    if not client_id.endswith(".apps.googleusercontent.com") or not client_secret:
+        return None
+    return {"client_id": client_id, "client_secret": client_secret}
 
 
-def client_config(config=None, callback=CALLBACK):
-    if callback not in (CALLBACK, WEB_CALLBACK):
-        raise ValueError
-    if config is None:
-        path = client_path(callback)
-        config = json.loads(
-            (path if path.exists() else ROOT / "client_secret.json").read_text()
-        )
-    kind = "web" if "web" in config else "installed"
-    client = config[kind]
+def web_flow(scopes, redirect_uri):
+    client = web_client()
+    if not client:
+        raise ValueError("Cliente OAuth não configurado")
+    config = {
+        **client,
+        "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    return Flow.from_client_config(
+        {"web": config},
+        scopes,
+        redirect_uri=redirect_uri,
+        autogenerate_code_verifier=True,
+    )
+
+
+def begin_login(redirect_uri):
+    flow = web_flow(IDENTITY, redirect_uri)
+    nonce = secrets.token_urlsafe(32)
+    # O login só precisa de identidade: sem refresh token.
+    url, state = flow.authorization_url(
+        access_type="online", prompt="select_account", nonce=nonce
+    )
+    return flow, url, state, nonce
+
+
+def finish_login(flow, code, nonce):
+    """Troca o código e devolve a identidade de um ID Token validado."""
+    flow.fetch_token(code=code, timeout=30)
+    client_id = flow.client_config["client_id"]
+    # Confere assinatura, emissor, audiência e expiração.
+    claims = id_token.verify_oauth2_token(
+        flow.oauth2session.token["id_token"],
+        GoogleRequest(),
+        client_id,
+        clock_skew_in_seconds=10,
+    )
+    subject, email = claims.get("sub"), claims.get("email")
     if (
-        not client["client_id"].endswith(".apps.googleusercontent.com")
-        or not client["client_secret"]
+        not secrets.compare_digest(
+            str(claims.get("nonce", "")).encode(), nonce.encode()
+        )
+        or claims.get("azp", client_id) != client_id
+        or claims.get("email_verified") is not True
+        or not isinstance(subject, str)
+        or not subject
+        or not isinstance(email, str)
+        or not email
     ):
-        raise ValueError
-    if callback == WEB_CALLBACK and kind != "web":
-        raise ValueError("OAuth HTTPS exige cliente Web")
-    if kind == "web" and callback not in client.get("redirect_uris", []):
-        raise ValueError
-    # Nunca usar URLs fornecidas no arquivo para enviar segredos.
+        raise ValueError("Identidade não confirmada")
     return {
-        kind: {
-            "client_id": client["client_id"],
-            "client_secret": client["client_secret"],
-            "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
-            "redirect_uris": [callback],
-        }
+        "sub": subject,
+        "email": email.lower(),
+        "name": str(claims.get("name") or email),
+        "picture": str(claims.get("picture") or ""),
     }
 
 
-def begin_oauth(alias, edit, callback=CALLBACK):
+def begin_oauth(alias, edit, redirect_uri):
+    # Cada fluxo pede só os próprios escopos. Sem include_granted_scopes, o token
+    # do Drive não acumula permissões do YouTube nem da identidade do administrador.
     scopes = YOUTUBE + ([EDIT] if edit else []) if alias else DRIVE
-    flow = InstalledAppFlow.from_client_config(
-        client_config(callback=callback), scopes, autogenerate_code_verifier=True
+    flow = web_flow(scopes, redirect_uri)
+    url, state = flow.authorization_url(
+        access_type="offline", prompt="consent select_account"
     )
-    flow.redirect_uri = callback
-    url, state = flow.authorization_url(access_type="offline", prompt="consent")
     return flow, url, state
 
 
