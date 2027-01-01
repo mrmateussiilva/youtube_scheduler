@@ -1,0 +1,39 @@
+services:
+  youtube-scheduler:
+    build: .
+    container_name: youtube-scheduler
+    restart: unless-stopped
+    stop_grace_period: 30m
+    user: "1000:1000"
+    ports:
+      - "127.0.0.1:8082:8082"
+    env_file:
+      - .env.v2
+    environment:
+      DATA_DIR: /app/data/v2
+      CREDENTIALS_DIR: /app/credentials
+      SCHEDULER_DOCKER: "1"
+    volumes:
+      - ./credentials:/app/credentials
+      - ./data/v2:/app/data/v2
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          from main import integration_token;
+          from urllib.request import Request, urlopen;
+          urlopen(Request('http://127.0.0.1:8082/health',
+          headers={'Authorization':'Bearer '+integration_token()}),timeout=3).close()
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

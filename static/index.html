@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube Scheduler</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<section id="login" hidden>
+ <form method="post" action="/admin/login" class="box">
+  <div class="brand"><i></i>YouTube <span>Scheduler</span></div>
+  <h1>Acesso administrativo</h1>
+  <p>Use a chave local para gerenciar seus canais e publicações.</p>
+  <label>Chave de acesso<input name="key" type="password" autocomplete="current-password" required autofocus></label>
+  <p id="reason" role="alert"></p>
+  <button class="primary">Entrar no painel</button>
+  <small>A chave está no arquivo <code>data/v2/admin.key</code> do servidor.</small>
+ </form>
+</section>
+<!-- painel -->
+<script defer src="/static/app.js"></script>
+<div id="shell" hidden>
+ <aside>
+  <div class="brand"><i></i>YouTube <span>Scheduler</span></div>
+  <nav></nav>
+  <footer><div id="worker"></div><button id="logout">Sair</button></footer>
+ </aside>
+ <main>
+  <header><div><button id="menu" aria-label="Menu"></button><h1></h1></div><div><small id="sync"></small><button class="primary" id="new">Novo vídeo</button></div></header>
+  <div id="warning" hidden></div>
+  <div id="content"></div>
+ </main>
+</div>
+<dialog><div id="sheet"></div></dialog>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,12 @@
+# Apenas código e manifestos entram no contexto.
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!main.py
+!google_api.py
+!static/
+static/**
+!static/index.html
+!static/style.css
+!static/app.js

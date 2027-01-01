@@ -1,24 +1,18 @@
-# Python-generated files
 __pycache__/
-*.py[oc]
+*.py[co]
+.pytest_cache/
+.ruff_cache/
 build/
 dist/
 wheels/
 *.egg-info
-
-# Virtual environments
 .venv/
-
-# Streamlit
-.streamlit/
-
-# Credentials (nunca versionar)
-credentials/client_secret.json
-credentials/token.json
-
-# Data (nunca versionar)
-data/videos.json
-data/ai_settings.json
-
-# Environment variables
 .env
+.env.*
+!.env.example
+.streamlit/
+credentials/**
+!credentials/client_secret.example.json
+data/
+*.sqlite3*
+*.mp4
