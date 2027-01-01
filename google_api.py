@@ -53,6 +53,23 @@ if MAX_VIDEO <= 0 or RESERVE < 0:
 TRANSIENT = {408, 429, 500, 502, 503, 504}
 
 
+class UploadRefused(Exception):
+    """O YouTube recusou abrir a sessão: nenhum byte foi enviado."""
+
+
+def error_code(exc):
+    """Resumo seguro para registro: sem mensagens, URLs ou tokens."""
+    if not isinstance(exc, HttpError):
+        return type(exc).__name__
+    try:
+        reason = json.loads(exc.content)["error"]["errors"][0]["reason"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        reason = ""
+    if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z0-9_.]{1,80}", reason):
+        reason = "unknown"
+    return f"youtube {exc.resp.status} {reason}"
+
+
 def retry(call):
     for attempt in range(3):
         try:
@@ -173,7 +190,14 @@ def upload(client, data, path, mime):
 
     # Reusar a mesma sessão permite ao SDK consultar o progresso após falha.
     while True:
-        chunk, result = retry(send_chunk)
+        try:
+            chunk, result = retry(send_chunk)
+        except HttpError as exc:
+            status = exc.resp.status
+            if request.resumable_uri is None and 400 <= status < 500:
+                if status not in TRANSIENT:
+                    raise UploadRefused(error_code(exc)) from None
+            raise
         if chunk:
             progress.get()(int(chunk.progress() * 100))
         if result is not None:

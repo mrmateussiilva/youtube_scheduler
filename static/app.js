@@ -141,6 +141,7 @@ const messages = {
   thumbnail: 'Thumbnail não confirmada',
   reconcile_upload: 'Resultado incerto. Confira o Studio antes de qualquer reenvio.',
   upload_rejected: 'Upload rejeitado',
+  upload_refused: 'O YouTube recusou o envio. O motivo está na linha do tempo.',
   upload_failed: 'Upload falhou',
   processing_terminated: 'Processamento interrompido',
   processing_failed: 'Processamento falhou',
@@ -540,7 +541,7 @@ async function details(id, update = false) {
       confirm: true
     }, 'Envio cancelado'), 'danger'));
   if (j.state === 'failed' && (j.video_id ? ['thumbnail', 'verification', 'channel', 'cleanup',
-      'processing_timeout'] : ['download', 'channel']).includes(j.error)) {
+      'processing_timeout'] : ['download', 'channel', 'upload_refused']).includes(j.error)) {
     actions.append(button('Tentar novamente', () => confirm(j.video_id ?
       'Verificar o mesmo vídeo e concluir as etapas pendentes?' :
       'Repetir o envio com os metadados originais? ' + (d.publish_at || d.privacy === 'public' ?

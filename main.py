@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import logging
 import os
 import re
 import secrets
@@ -199,9 +200,17 @@ def process(job):
                 )
                 google.thumbnail(client, video_id, image, mime)
         update(job_id, "done")
-    except Exception:  # noqa: BLE001 - isola cada job de erros do SDK
+    except Exception as exc:  # noqa: BLE001 - isola cada job de erros do SDK
         # Nunca expor mensagens do SDK, URLs de sessão ou tokens.
-        if stage == "upload":
+        refused = isinstance(exc, google.UploadRefused)
+        detail = str(exc) if refused else google.error_code(exc)
+        event(detail, job_id, "error")
+        logging.getLogger("uvicorn.error").warning(
+            "job %s etapa %s: %s", job_id, stage, detail
+        )
+        if refused:
+            update(job_id, "failed", "upload_refused")
+        elif stage == "upload":
             update(job_id, "uncertain", "reconcile_upload", video_id)
         else:
             with closing(database()) as db:
@@ -1028,7 +1037,7 @@ def action_job(job_id: str, action: str, data: Annotated[dict, Depends(checked)]
             result = db.execute(
                 """UPDATE jobs SET state=CASE WHEN video_id IS NULL THEN 'queued' ELSE 'processing' END,
                  deadline=CASE WHEN video_id IS NOT NULL THEN ? END, delay=NULL,next_check=0,error=NULL,updated_at=?
-                 WHERE id=? AND state='failed' AND ((video_id IS NULL AND error IN ('channel','download'))
+                 WHERE id=? AND state='failed' AND ((video_id IS NULL AND error IN ('channel','download','upload_refused'))
                  OR (video_id IS NOT NULL AND error IN ('processing_timeout','verification','channel','thumbnail','cleanup')))""",
                 (time.time() + PROCESSING_TIMEOUT, now(), job_id),
             )

@@ -206,6 +206,7 @@ Exemplo de resposta. ID desconhecido retorna 404.
 | processing | ID persistido. A fila continua enquanto o YouTube processa o vídeo. O serviço retoma a consulta após reinício |
 | done | YouTube retornou processed e succeeded. Privacidade, agenda e eventual thumbnail foram confirmadas |
 | failed | Consulte error para identificar a etapa. Se houver video_id, confira o vídeo existente, inclusive quando falhar a thumbnail |
+| failed com upload_refused | O YouTube recusou abrir o envio, nada foi transferido. O motivo aparece na linha do tempo e em `docker compose logs`. Corrija e use Tentar novamente no painel |
 | cancelled | Cancelado antes do upload. A chave de idempotência permanece reservada |
 | uncertain | Upload interrompido ou sem confirmação segura. Não há novo envio automático |
 

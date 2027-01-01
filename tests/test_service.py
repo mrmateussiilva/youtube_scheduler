@@ -444,3 +444,35 @@ def test_migrate_old_database(tmp_path, monkeypatch, youtube):
     main.process(old)
     assert read("old")["state"] == "done"
     youtube.videos().insert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "responses,state,error",
+    [
+        # Recusa ao abrir a sessão: nada foi enviado.
+        ([400], "failed", "upload_refused"),
+        # Falha depois da sessão aberta: o resultado continua incerto.
+        ([200, 400], "uncertain", "reconcile_upload"),
+    ],
+)
+def test_upload_reason(client, monkeypatch, youtube, responses, state, error):
+    from httplib2 import Response
+
+    body = json.dumps(
+        {"error": {"message": "secret", "errors": [{"reason": "uploadLimitExceeded"}]}}
+    ).encode()
+    http = Mock(spec=["request"])
+    http.request.side_effect = [
+        (Response({"status": str(code), "location": "https://example.invalid/s"}), body)
+        for code in responses
+    ]
+    api = google.build("youtube", "v3", http=http, static_discovery=True)
+    monkeypatch.setattr(google, "youtube", lambda *_: api)
+    job_id = submit(client)
+    main.process(read(job_id))
+    job = read(job_id)
+    assert (job["state"], job["error"], job["video_id"]) == (state, error, None)
+    with closing(main.database()) as db:
+        messages = [r["message"] for r in db.execute("SELECT message FROM events")]
+    assert "youtube 400 uploadLimitExceeded" in messages
+    assert not any("secret" in m or "example.invalid" in m for m in messages)
